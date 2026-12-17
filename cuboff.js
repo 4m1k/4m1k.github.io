@@ -4,10 +4,32 @@
     if (window.__cuboff_fixed_loaded__) return;
     window.__cuboff_fixed_loaded__ = true;
 
-    var VERSION = '2.0.0';
+    var VERSION = '2.1.0';
     var AD_API = /\/api\/ad\/get\//i;
     var EMPTY_ADS = '{"ad":[]}';
     var EMPTY_ADS_URL = 'data:application/json,' + encodeURIComponent(EMPTY_ADS);
+    var END_EVENTS = {
+        start: 1,
+        ready: 1,
+        canplay: 1,
+        play: 1,
+        playing: 1,
+        external: 1,
+        destroy: 1,
+        error: 1
+    };
+    var NAV_EVENTS = {
+        start: 1,
+        ready: 1,
+        playing: 1
+    };
+    var KEEP_CONTROLLERS = {
+        select: 1,
+        modal: 1,
+        settings: 1,
+        keyboard: 1,
+        input: 1
+    };
     var playerTries = 0;
     var appReadyDone = false;
 
@@ -35,19 +57,115 @@
     }
 
     function installNetworkBlocker() {
-        if (!window.__cuboff_xhr_patched__) {
+        if (!window.__cuboff_xhr_patched__ && window.XMLHttpRequest) {
             window.__cuboff_xhr_patched__ = true;
 
-            var nativeOpen = XMLHttpRequest.prototype.open;
+            var xhrProto = XMLHttpRequest.prototype;
+            var nativeOpen = xhrProto.open;
+            var nativeSend = xhrProto.send;
+            var nativeSetHeader = xhrProto.setRequestHeader;
+            var nativeGetHeader = xhrProto.getResponseHeader;
+            var nativeGetAllHeaders = xhrProto.getAllResponseHeaders;
+            var nativeAbort = xhrProto.abort;
 
-            XMLHttpRequest.prototype.open = function (method, url) {
+            function defineXhrProp(xhr, name, value) {
+                Object.defineProperty(xhr, name, {
+                    value: value,
+                    configurable: true,
+                    writable: true
+                });
+            }
+
+            function emitXhrEvent(xhr, type) {
+                var handler = xhr['on' + type];
+                if (typeof handler === 'function') {
+                    try {
+                        handler.call(xhr, { type: type, target: xhr, currentTarget: xhr });
+                    } catch (e) {}
+                }
+
+                if (typeof xhr.dispatchEvent === 'function' && window.Event) {
+                    try {
+                        xhr.dispatchEvent(new Event(type));
+                    } catch (e) {}
+                }
+            }
+
+            xhrProto.open = function (method, url) {
                 var address = String(url || '');
 
                 if (AD_API.test(address)) {
-                    arguments[1] = EMPTY_ADS_URL;
+                    try {
+                        defineXhrProp(this, 'readyState', 1);
+                        defineXhrProp(this, 'status', 0);
+                        defineXhrProp(this, 'statusText', '');
+                        defineXhrProp(this, 'responseURL', address);
+                        this.__cuboff_ad_xhr = true;
+                        this.__cuboff_aborted = false;
+                        return;
+                    } catch (e) {
+                        var args = Array.prototype.slice.call(arguments);
+                        args[1] = EMPTY_ADS_URL;
+                        return nativeOpen.apply(this, args);
+                    }
                 }
 
+                this.__cuboff_ad_xhr = false;
                 return nativeOpen.apply(this, arguments);
+            };
+
+            xhrProto.setRequestHeader = function () {
+                if (this.__cuboff_ad_xhr) return;
+                return nativeSetHeader.apply(this, arguments);
+            };
+
+            xhrProto.getResponseHeader = function (name) {
+                if (this.__cuboff_ad_xhr) {
+                    return String(name || '').toLowerCase() === 'content-type' ? 'application/json' : null;
+                }
+                return nativeGetHeader.apply(this, arguments);
+            };
+
+            xhrProto.getAllResponseHeaders = function () {
+                if (this.__cuboff_ad_xhr) {
+                    return 'content-type: application/json\r\n';
+                }
+                return nativeGetAllHeaders.apply(this, arguments);
+            };
+
+            xhrProto.abort = function () {
+                if (this.__cuboff_ad_xhr) {
+                    this.__cuboff_aborted = true;
+                    return;
+                }
+                return nativeAbort.apply(this, arguments);
+            };
+
+            xhrProto.send = function () {
+                if (!this.__cuboff_ad_xhr) {
+                    return nativeSend.apply(this, arguments);
+                }
+
+                var xhr = this;
+                xhr.__cuboff_aborted = false;
+
+                setTimeout(function () {
+                    if (xhr.__cuboff_aborted) return;
+
+                    var body = xhr.responseType === 'json' ? { ad: [] } : EMPTY_ADS;
+
+                    try {
+                        defineXhrProp(xhr, 'readyState', 4);
+                        defineXhrProp(xhr, 'status', 200);
+                        defineXhrProp(xhr, 'statusText', 'OK');
+                        defineXhrProp(xhr, 'responseText', EMPTY_ADS);
+                        defineXhrProp(xhr, 'response', body);
+                    } catch (e) {}
+
+                    emitXhrEvent(xhr, 'readystatechange');
+                    emitXhrEvent(xhr, 'load');
+                    emitXhrEvent(xhr, 'loadend');
+                }, 0);
             };
         }
 
@@ -98,40 +216,109 @@
         }
     }
 
+    function getAdBypassState(player) {
+        if (player.__cuboff_ad_state) return player.__cuboff_ad_state;
+
+        var state = {
+            active: false,
+            restore: null,
+            timer: null,
+            navTimer: null,
+            begin: function (data) {
+                state.end();
+                cleanAdFields(data);
+
+                if (!data || typeof data !== 'object' || data.iptv) return;
+
+                var hadIptv = has(data, 'iptv');
+                var originalIptv = data.iptv;
+
+                state.active = true;
+                state.restore = function () {
+                    if (hadIptv) {
+                        data.iptv = originalIptv;
+                    } else if (data.iptv === true) {
+                        delete data.iptv;
+                    }
+                };
+                state.timer = setTimeout(state.end, 1500);
+
+                data.iptv = true;
+            },
+            end: function () {
+                state.active = false;
+
+                if (state.timer) {
+                    clearTimeout(state.timer);
+                    state.timer = null;
+                }
+
+                if (state.restore) {
+                    state.restore();
+                    state.restore = null;
+                }
+            },
+            clearNavTimer: function () {
+                if (state.navTimer) {
+                    clearTimeout(state.navTimer);
+                    state.navTimer = null;
+                }
+            }
+        };
+
+        player.__cuboff_ad_state = state;
+        return state;
+    }
+
+    function ensurePlayerNavigation() {
+        try {
+            if (!window.Lampa || !Lampa.Controller || typeof Lampa.Controller.enabled !== 'function') return;
+
+            var enabled = Lampa.Controller.enabled();
+            var name = enabled && enabled.name ? String(enabled.name) : '';
+
+            if (name.indexOf('player') === 0 || KEEP_CONTROLLERS[name]) return;
+
+            Lampa.Controller.toggle('player');
+        } catch (e) {}
+    }
+
     function installPlayerListenerPatch(player) {
         if (!player.listener || player.listener.__cuboff_send_patched__) return;
 
         var listener = player.listener;
         var originalSend = listener.send;
-        var restore = null;
+        var adBypass = getAdBypassState(player);
 
         listener.send = function (type, event) {
-            if (restore && (type === 'create' || type === 'start' || type === 'external' || type === 'destroy')) {
-                restore();
-                restore = null;
-            }
+            if (END_EVENTS[type]) {
+                var hadBypass = adBypass.active || !!adBypass.restore;
+                adBypass.end();
+                adBypass.clearNavTimer();
 
-            var result = originalSend.apply(this, arguments);
+                if (event && event.data) {
+                    cleanAdFields(event.data);
+                }
+
+                var endResult = originalSend.apply(this, arguments);
+
+                if (hadBypass && NAV_EVENTS[type]) {
+                    ensurePlayerNavigation();
+                    adBypass.navTimer = setTimeout(function () {
+                        adBypass.navTimer = null;
+                        ensurePlayerNavigation();
+                    }, 50);
+                }
+
+                return endResult;
+            }
 
             if (type === 'create' && event && event.data) {
-                var data = event.data;
-                var hadIptv = has(data, 'iptv');
-                var iptv = data.iptv;
-
-                restore = function () {
-                    if (hadIptv) {
-                        data.iptv = iptv;
-                    } else if (data.iptv === true) {
-                        delete data.iptv;
-                    }
-                };
-
-                data.iptv = true;
-
-                cleanAdFields(data);
+                adBypass.clearNavTimer();
+                adBypass.begin(event.data);
             }
 
-            return result;
+            return originalSend.apply(this, arguments);
         };
 
         listener.__cuboff_send_patched__ = true;
@@ -149,12 +336,14 @@
         }
 
         var player = Lampa.Player;
+        var adBypass = getAdBypassState(player);
 
         if (!player.__cuboff_play_patched__ && typeof player.play === 'function') {
             var nativePlay = player.play;
 
             player.play = function (data) {
-                cleanAdFields(data);
+                adBypass.clearNavTimer();
+                adBypass.begin(data);
                 return nativePlay.apply(this, arguments);
             };
 
@@ -165,6 +354,8 @@
             var nativeIptv = player.iptv;
 
             player.iptv = function (data) {
+                adBypass.clearNavTimer();
+                adBypass.end();
                 cleanAdFields(data);
                 return nativeIptv.apply(this, arguments);
             };
@@ -179,18 +370,26 @@
                 var data = nativePlaydata.apply(this, arguments);
 
                 if (!data || typeof data !== 'object') return data;
+
+                cleanAdFields(data);
+
+                if (!adBypass.active || data.iptv) {
+                    return data;
+                }
+
                 if (!data.__cuboff_pd_active) {
                     data.__cuboff_pd_active = true;
                     data.__cuboff_pd_had = has(data, 'iptv');
                     data.__cuboff_pd_original = data.iptv;
                     data.iptv = true;
-                    cleanAdFields(data);
 
                     setTimeout(function () {
-                        if (data.__cuboff_pd_had) {
-                            data.iptv = data.__cuboff_pd_original;
-                        } else if (data.iptv === true) {
-                            delete data.iptv;
+                        if (adBypass.active) {
+                            if (data.__cuboff_pd_had) {
+                                data.iptv = data.__cuboff_pd_original;
+                            } else if (data.iptv === true) {
+                                delete data.iptv;
+                            }
                         }
 
                         delete data.__cuboff_pd_active;
@@ -199,7 +398,6 @@
                     }, 0);
                 } else {
                     data.iptv = true;
-                    cleanAdFields(data);
                 }
 
                 return data;
@@ -220,14 +418,12 @@
         style.type = 'text/css';
         style.innerHTML = [
             '.button--subscribe,',
-            '[class*="subscribe"]:not([class*="sync"]),',
-            '[class*="premium"]:not(.premium-quality):not([class*="sync"]),',
             '.open--premium,',
             '.open--feed,',
             '.open--notice,',
             '.icon--blink,',
-            '[class*="black-friday"],',
-            '[class*="christmas"],',
+            '.black-friday,',
+            '.christmas,',
             '.ad-server,',
             '.ad-bot,',
             '.full-start__button.button--options,',
@@ -238,11 +434,13 @@
 
         (document.head || document.body).appendChild(style);
 
-        setTimeout(function () {
-            try {
-                $('.open--feed, .open--premium, .open--notice, .icon--blink, [class*="friday"], [class*="christmas"]').remove();
-            } catch (e) {}
-        }, 1000);
+        if (window.$) {
+            setTimeout(function () {
+                try {
+                    $('.open--feed, .open--premium, .open--notice, .icon--blink, [class*="friday"], [class*="christmas"]').remove();
+                } catch (e) {}
+            }, 1000);
+        }
     }
 
     function removeAdsOnToggle() {
@@ -254,7 +452,7 @@
 
                 setTimeout(function () {
                     try {
-                        if (Lampa.Activity.active().component === 'full') {
+                        if (window.$ && Lampa.Activity && Lampa.Activity.active && Lampa.Activity.active().component === 'full') {
                             $('.ad-server, .ad-bot').remove();
                         }
                     } catch (e) {}
@@ -267,12 +465,16 @@
         if (appReadyDone) return;
         appReadyDone = true;
 
+        installNetworkBlocker();
+        patchPlayer();
         initializeUi();
         removeAdsOnToggle();
 
-        try {
-            $('[data-action="feed"], [data-action="subscribes"], [data-action="myperson"]').remove();
-        } catch (e) {}
+        if (window.$) {
+            try {
+                $('[data-action="feed"], [data-action="subscribes"], [data-action="myperson"]').remove();
+            } catch (e) {}
+        }
     }
 
     function waitForApp() {
@@ -297,12 +499,6 @@
 
         setTimeout(waitForApp, 500);
     }
-
-    try {
-        if (window.Lampa && Lampa.Platform && Lampa.Platform.tv) {
-            Lampa.Platform.tv();
-        }
-    } catch (e) {}
 
     installNetworkBlocker();
     patchPlayer();
