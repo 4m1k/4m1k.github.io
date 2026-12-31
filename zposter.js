@@ -1,10 +1,11 @@
+
 (function () {
     'use strict';
 
     if (window.zona_posters_loaded) return;
     window.zona_posters_loaded = true;
 
-    var VERSION = '1.0.0';
+    var VERSION = '1.0.2';
 
     var DEFAULT_PROXY = 'https://zona-posters.lisiyvirus.workers.dev';
 
@@ -239,6 +240,7 @@
             + '&k=' + encodeURIComponent(meta.k || 'movie')
             + '&kind=' + encodeURIComponent(meta.kind || 'poster')
             + '&s=' + encodeURIComponent(parsed.size || '')
+            + '&v=' + encodeURIComponent(VERSION)
             + '&fb=' + encodeURIComponent(fallbackUrl || '');
     }
 
