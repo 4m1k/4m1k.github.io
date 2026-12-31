@@ -5,7 +5,7 @@
     if (window.kinotrek_posters_loaded) return;
     window.kinotrek_posters_loaded = true;
 
-    var VERSION = '1.0.0';
+    var VERSION = '1.0.1';
 
     var DEFAULT_PROXY = 'https://zona-posters.lisiyvirus.workers.dev';
 
@@ -15,9 +15,11 @@
 
     var PING_TTL = 24 * 60 * 60 * 1000;
     var INDEX_MAX = 6000;
+    var FAIL_TTL = 6 * 60 * 60 * 1000;
 
     var index = {};
     var indexCount = 0;
+    var failed = {}; // файл постера -> время последней ошибки загрузки
 
     var proxyOk = null; // null = ещё не знаем (считаем доступным), true/false
 
@@ -262,6 +264,9 @@
                 // TorrentKino отдаёт только постеры — бэкдропы идут дальше по цепочке
                 if (meta.kind !== 'poster') return prevImage(url);
 
+                // этот постер уже не загрузился через воркер — сразу отдаём запасной
+                if (isFailed(parsed.file)) return prevImage(url);
+
                 var fb = prevImage(url);
                 var kt = buildKinotrekUrl(parsed, meta, fb);
 
@@ -295,6 +300,7 @@
                 var meta = index[parsed.file];
                 if (!meta) return original(url);
                 if (meta.kind !== 'poster') return original(url);
+                if (isFailed(parsed.file)) return original(url);
                 var fb = original(url);
                 return buildKinotrekUrl(parsed, meta, fb) || fb;
             } catch (e) {
@@ -376,6 +382,31 @@
     /*  Ошибки загрузки картинок: imgr1 -> imgw1, воркер -> fb         */
     /* -------------------------------------------------------------- */
 
+    function failedFileFromUrl(src) {
+        var m = String(src || '').match(/[?&]p=([^&]+)/);
+        if (!m) return '';
+        try { return decodeURIComponent(m[1]); } catch (e) { return ''; }
+    }
+
+    function markFailed(file) {
+        if (!file) return;
+        failed[file] = Date.now();
+        var keys = Object.keys(failed);
+        if (keys.length > 3000) {
+            for (var i = 0; i < 1000; i++) delete failed[keys[i]];
+        }
+    }
+
+    function isFailed(file) {
+        var t = failed[file];
+        if (!t) return false;
+        if (Date.now() - t > FAIL_TTL) {
+            delete failed[file];
+            return false;
+        }
+        return true;
+    }
+
     function onImageError(e) {
         var el = e.target;
         if (!el || el.tagName !== 'IMG') return;
@@ -391,8 +422,9 @@
         }
 
         if (src.indexOf('/kt/poster?') >= 0) {
+            markFailed(failedFileFromUrl(src));
             var fb = swapFromWorkerUrl(src);
-            if (fb && el.getAttribute('data-kinotrek-fb') !== '1') {
+            if (fb && el.src !== fb) {
                 el.setAttribute('data-kinotrek-fb', '1');
                 el.src = fb;
             }
